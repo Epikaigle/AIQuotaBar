@@ -57,7 +57,9 @@ Each menu bar item shows `<5h-countdown> <remaining%> · <weekly-countdown> <rem
    xcode-select --install
    ```
 3. **Provider CLIs** (install the ones you use):
-   - **CodexBar CLI** (required for Codex, and used as a fallback for Antigravity):
+   - **Codex CLI / CodexBar CLI** (for Codex):
+     - If you are already signed into Codex CLI (`~/.codex/auth.json`), `AIQuotaBar` queries the OAuth usage endpoint directly via `URLSession` (~0.4s) without needing to spawn a subprocess.
+     - **CodexBar CLI** is optional and used as a fallback (e.g. to refresh expired tokens or Keychain-stored credentials, and as a fallback for Antigravity):
      ```bash
      brew install steipete/tap/codexbar
      ```
@@ -186,7 +188,8 @@ This unloads the `com.epikaigle.aiquotabar` LaunchAgent and removes both the `.p
 
 - **Single-file AppKit app** (`Sources/main.swift`): uses `NSApplication.shared` with `.accessory` activation policy (no Dock icon).
 - **Isolated refresh pipelines**: `com.epikaigle.aiquotabar.codex` and `com.epikaigle.aiquotabar.antigravity` run independently on `.utility` dispatch queues with 35-second subprocess timeouts, 10-second fast startup retries (up to 6 attempts), and stale-data caching for up to 2 consecutive failures.
-- **Antigravity fallback chain**: queries `agy -p /usage --output-format json` first and falls back to `codexbar usage --provider antigravity --source auto --json` if needed.
+- **Codex fast path + fallback**: reads `~/.codex/auth.json` and calls `https://chatgpt.com/backend-api/wham/usage` directly over a shared ephemeral `URLSession` (~0.4s), falling back to `codexbar usage --provider codex --source oauth --no-credits --json` if the token is missing or expired.
+- **Antigravity fast subprocess + fallback**: runs `agy -p /usage --output-format json` inside an isolated empty working directory (`~/Library/Caches/AIQuotaBar/empty`) with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `NO_COLOR=1` so the CLI skips workspace scanning and update checks, falling back to `codexbar usage --provider antigravity --source auto --json` only when `agy` returns no data (and skipping the fallback when `agy` reports that re-authentication is required).
 
 ---
 

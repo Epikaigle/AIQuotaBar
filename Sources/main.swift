@@ -73,19 +73,22 @@ struct QuotaResult {
     let fiveHourResetsAt: Date?
     let weeklyResetsAt: Date?
     let needsAuth: Bool
+    let source: String?
 
     init(
         fiveHourRemaining: Int?,
         weeklyRemaining: Int?,
         fiveHourResetsAt: Date? = nil,
         weeklyResetsAt: Date? = nil,
-        needsAuth: Bool
+        needsAuth: Bool,
+        source: String? = nil
     ) {
         self.fiveHourRemaining = fiveHourRemaining
         self.weeklyRemaining = weeklyRemaining
         self.fiveHourResetsAt = fiveHourResetsAt
         self.weeklyResetsAt = weeklyResetsAt
         self.needsAuth = needsAuth
+        self.source = source
     }
 
     var hasAnyValue: Bool {
@@ -340,7 +343,57 @@ private struct AgyBucket: Decodable {
     let reset_time: String?
 }
 
+private struct CodexAuthFile: Decodable {
+    let tokens: CodexAuthTokens?
+}
+
+private struct CodexAuthTokens: Decodable {
+    let access_token: String?
+    let account_id: String?
+}
+
+private struct CodexWhamUsageResponse: Decodable {
+    let rate_limit: CodexWhamRateLimit?
+}
+
+private struct CodexWhamRateLimit: Decodable {
+    let primary_window: CodexWhamWindow?
+    let secondary_window: CodexWhamWindow?
+}
+
+private struct CodexWhamWindow: Decodable {
+    let used_percent: Double?
+    let limit_window_seconds: Int?
+    let reset_after_seconds: Int?
+    let reset_at: Double?
+}
+
 // MARK: - Subprocess & Fetchers
+
+private let sharedURLSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.urlCache = nil
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.timeoutIntervalForRequest = 10
+    config.timeoutIntervalForResource = 12
+    config.waitsForConnectivity = false
+    config.httpMaximumConnectionsPerHost = 2
+    return URLSession(configuration: config)
+}()
+
+private func emptyWorkingDirectoryURL() -> URL {
+    let cachesDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/AIQuotaBar/empty", isDirectory: true)
+    if !FileManager.default.fileExists(atPath: cachesDir.path) {
+        try? FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+    }
+    if FileManager.default.fileExists(atPath: cachesDir.path) {
+        return cachesDir
+    }
+    return FileManager.default.temporaryDirectory
+}
 
 private struct ProcessOutput {
     let exitCode: Int32
@@ -353,10 +406,14 @@ private func runSubprocess(executable: String, arguments: [String], timeoutSecon
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
+    process.currentDirectoryURL = emptyWorkingDirectoryURL()
+    process.standardInput = FileHandle.nullDevice
 
     var env = ProcessInfo.processInfo.environment
     let homePath = FileManager.default.homeDirectoryForCurrentUser.path
     env["PATH"] = "\(homePath)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env["NO_COLOR"] = "1"
     process.environment = env
 
     let stdoutPipe = Pipe()
@@ -458,7 +515,90 @@ private func clampRemainingPercent(fromFraction fraction: Double) -> Int {
     return max(0, min(100, Int(pct.rounded())))
 }
 
-private func fetchCodexQuota() -> QuotaResult {
+private func parseWhamWindow(_ window: CodexWhamWindow?, now: Date) -> (remaining: Int?, resetsAt: Date?) {
+    guard let window else { return (nil, nil) }
+    let remaining = window.used_percent.map { clampRemainingPercent(fromUsed: $0) }
+    let resetsAt = window.reset_at.map { Date(timeIntervalSince1970: $0) }
+        ?? window.reset_after_seconds.map { now.addingTimeInterval(TimeInterval($0)) }
+    return (remaining, resetsAt)
+}
+
+private func fetchCodexViaDirectAPI() -> QuotaResult? {
+    let authURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".codex/auth.json")
+    guard let authData = try? Data(contentsOf: authURL),
+          let auth = try? JSONDecoder().decode(CodexAuthFile.self, from: authData),
+          let accessToken = auth.tokens?.access_token?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !accessToken.isEmpty,
+          let endpointURL = URL(string: "https://chatgpt.com/backend-api/wham/usage") else {
+        return nil
+    }
+
+    var request = URLRequest(url: endpointURL)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 10
+    request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    if let accountId = auth.tokens?.account_id?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !accountId.isEmpty {
+        request.setValue(accountId, forHTTPHeaderField: "ChatGPT-Account-Id")
+    }
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.setValue("AIQuotaBar/1.0", forHTTPHeaderField: "User-Agent")
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var responseData: Data?
+    var statusCode: Int?
+
+    let task = sharedURLSession.dataTask(with: request) { data, response, error in
+        if error == nil, let http = response as? HTTPURLResponse {
+            statusCode = http.statusCode
+            responseData = data
+        }
+        semaphore.signal()
+    }
+    task.resume()
+
+    if semaphore.wait(timeout: .now() + 12) == .timedOut {
+        task.cancel()
+        return nil
+    }
+
+    guard statusCode == 200,
+          let data = responseData,
+          let payload = try? JSONDecoder().decode(CodexWhamUsageResponse.self, from: data),
+          let rateLimit = payload.rate_limit else {
+        return nil
+    }
+
+    let now = Date()
+    let primaryWindow = rateLimit.primary_window
+    let secondaryWindow = rateLimit.secondary_window
+
+    let fiveHourParsed: (remaining: Int?, resetsAt: Date?)
+    let weeklyParsed: (remaining: Int?, resetsAt: Date?)
+
+    if secondaryWindow == nil,
+       let primary = primaryWindow,
+       (primary.limit_window_seconds ?? 0) > 86_400 {
+        fiveHourParsed = (nil, nil)
+        weeklyParsed = parseWhamWindow(primary, now: now)
+    } else {
+        fiveHourParsed = parseWhamWindow(primaryWindow, now: now)
+        weeklyParsed = parseWhamWindow(secondaryWindow, now: now)
+    }
+
+    let result = QuotaResult(
+        fiveHourRemaining: fiveHourParsed.remaining,
+        weeklyRemaining: weeklyParsed.remaining,
+        fiveHourResetsAt: fiveHourParsed.resetsAt,
+        weeklyResetsAt: weeklyParsed.resetsAt,
+        needsAuth: false,
+        source: "direct-oauth"
+    )
+    return result.hasAnyValue ? result : nil
+}
+
+private func fetchCodexViaCodexBar() -> QuotaResult {
     guard let cliPath = codexBarCLIPath() else {
         return QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: false)
     }
@@ -487,8 +627,16 @@ private func fetchCodexQuota() -> QuotaResult {
         weeklyRemaining: weekly,
         fiveHourResetsAt: fiveHourResetsAt,
         weeklyResetsAt: weeklyResetsAt,
-        needsAuth: false
+        needsAuth: false,
+        source: "codexbar"
     )
+}
+
+private func fetchCodexQuota() -> QuotaResult {
+    if let direct = fetchCodexViaDirectAPI() {
+        return direct
+    }
+    return fetchCodexViaCodexBar()
 }
 
 private func containsAuthPrompt(_ text: String) -> Bool {
@@ -540,14 +688,15 @@ private func fetchAntigravityViaAgy() -> QuotaResult? {
                 weeklyRemaining: weekly,
                 fiveHourResetsAt: fiveHourResetsAt,
                 weeklyResetsAt: weeklyResetsAt,
-                needsAuth: false
+                needsAuth: false,
+                source: "agy"
             )
         }
     }
 
     let combined = result.stdout + "\n" + result.stderr
     if containsAuthPrompt(combined) {
-        return QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: true)
+        return QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: true, source: "agy")
     }
     return nil
 }
@@ -573,7 +722,7 @@ private func fetchAntigravityViaCodexBar() -> QuotaResult? {
 
     if entry.source == "offline" || entry.error != nil {
         let msg = entry.error?.message ?? ""
-        return QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: containsAuthPrompt(msg))
+        return QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: containsAuthPrompt(msg), source: "codexbar")
     }
 
     guard let extras = entry.usage?.extraRateWindows else {
@@ -594,7 +743,8 @@ private func fetchAntigravityViaCodexBar() -> QuotaResult? {
             weeklyRemaining: weekly,
             fiveHourResetsAt: fiveHourResetsAt,
             weeklyResetsAt: weeklyResetsAt,
-            needsAuth: false
+            needsAuth: false,
+            source: "codexbar"
         )
     }
     return nil
@@ -602,7 +752,7 @@ private func fetchAntigravityViaCodexBar() -> QuotaResult? {
 
 private func fetchAntigravityQuota() -> QuotaResult {
     if let agyResult = fetchAntigravityViaAgy() {
-        if agyResult.hasAnyValue {
+        if agyResult.hasAnyValue || agyResult.needsAuth {
             return agyResult
         }
         if let fallback = fetchAntigravityViaCodexBar(), fallback.hasAnyValue {
@@ -936,23 +1086,46 @@ if CommandLine.arguments.contains("--test-fetch") {
     let group = DispatchGroup()
     var codexResult = QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: false)
     var agyResult = QuotaResult(fiveHourRemaining: nil, weeklyRemaining: nil, needsAuth: false)
+    var codexDuration: CFAbsoluteTime = 0
+    var agyDuration: CFAbsoluteTime = 0
 
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
+        let start = CFAbsoluteTimeGetCurrent()
         codexResult = fetchCodexQuota()
+        codexDuration = CFAbsoluteTimeGetCurrent() - start
         group.leave()
     }
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
+        let start = CFAbsoluteTimeGetCurrent()
         agyResult = fetchAntigravityQuota()
+        agyDuration = CFAbsoluteTimeGetCurrent() - start
         group.leave()
     }
     group.wait()
 
     let now = Date()
     let iso = ISO8601DateFormatter()
-    print("Codex: 5h=\(codexResult.fiveHourRemaining.map(String.init) ?? "nil")% (reset=\(codexResult.fiveHourResetsAt.map { iso.string(from: $0) } ?? "nil")) 7d=\(codexResult.weeklyRemaining.map(String.init) ?? "nil")% (reset=\(codexResult.weeklyResetsAt.map { iso.string(from: $0) } ?? "nil")) title=\"\(codexResult.formattedTitle(now: now))\"")
-    print("Antigravity (Gemini): 5h=\(agyResult.fiveHourRemaining.map(String.init) ?? "nil")% (reset=\(agyResult.fiveHourResetsAt.map { iso.string(from: $0) } ?? "nil")) 7d=\(agyResult.weeklyRemaining.map(String.init) ?? "nil")% (reset=\(agyResult.weeklyResetsAt.map { iso.string(from: $0) } ?? "nil")) needsAuth=\(agyResult.needsAuth) title=\"\(agyResult.formattedTitle(now: now))\"")
+    let codexSrc = codexResult.source ?? "none"
+    let agySrc = agyResult.source ?? "none"
+    print(String(format: "Codex [%@, %.2fs]: 5h=%@%% (reset=%@) 7d=%@%% (reset=%@) title=\"%@\"",
+                 codexSrc,
+                 codexDuration,
+                 codexResult.fiveHourRemaining.map(String.init) ?? "nil",
+                 codexResult.fiveHourResetsAt.map { iso.string(from: $0) } ?? "nil",
+                 codexResult.weeklyRemaining.map(String.init) ?? "nil",
+                 codexResult.weeklyResetsAt.map { iso.string(from: $0) } ?? "nil",
+                 codexResult.formattedTitle(now: now)))
+    print(String(format: "Antigravity (Gemini) [%@, %.2fs]: 5h=%@%% (reset=%@) 7d=%@%% (reset=%@) needsAuth=%@ title=\"%@\"",
+                 agySrc,
+                 agyDuration,
+                 agyResult.fiveHourRemaining.map(String.init) ?? "nil",
+                 agyResult.fiveHourResetsAt.map { iso.string(from: $0) } ?? "nil",
+                 agyResult.weeklyRemaining.map(String.init) ?? "nil",
+                 agyResult.weeklyResetsAt.map { iso.string(from: $0) } ?? "nil",
+                 agyResult.needsAuth ? "true" : "false",
+                 agyResult.formattedTitle(now: now)))
     exit(0)
 }
 
