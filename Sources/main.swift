@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 // MARK: - Localization
@@ -17,7 +18,7 @@ private enum L10n {
     static var dayUnit: String { isFrench ? "j" : "d" }
     static var weeklyFallback: String { isFrench ? "7j" : "7d" }
     static var refresh: String { isFrench ? "Actualiser" : "Refresh" }
-    static var connectAntigravity: String { isFrench ? "Connecter Antigravity (agy)…" : "Sign in to Antigravity (agy)…" }
+    static var connectAntigravity: String { isFrench ? "Se connecter" : "Sign in" }
     static var quit: String { isFrench ? "Quitter" : "Quit" }
     static var tooltip: String {
         isFrench
@@ -395,6 +396,21 @@ private func emptyWorkingDirectoryURL() -> URL {
     return FileManager.default.temporaryDirectory
 }
 
+private func noBrowserBinDirectoryURL() -> URL {
+    let dirURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/AIQuotaBar/nobrowser", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+    let openShimURL = dirURL.appendingPathComponent("open")
+    let shimContent = "#!/bin/sh\nexit 1\n"
+    let existing = try? String(contentsOf: openShimURL, encoding: .utf8)
+    if existing != shimContent {
+        try? shimContent.write(to: openShimURL, atomically: true, encoding: .utf8)
+    }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: openShimURL.path)
+    return dirURL
+}
+
 private struct ProcessOutput {
     let exitCode: Int32
     let stdout: String
@@ -411,7 +427,11 @@ private func runSubprocess(executable: String, arguments: [String], timeoutSecon
 
     var env = ProcessInfo.processInfo.environment
     let homePath = FileManager.default.homeDirectoryForCurrentUser.path
-    env["PATH"] = "\(homePath)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let noBrowserDir = noBrowserBinDirectoryURL().path
+    env["PATH"] = "\(noBrowserDir):\(homePath)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["CI"] = "true"
+    env["NO_BROWSER"] = "1"
+    env["BROWSER"] = "false"
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     env["NO_COLOR"] = "1"
     process.environment = env
@@ -452,15 +472,21 @@ private func runSubprocess(executable: String, arguments: [String], timeoutSecon
     var timedOut = false
     if waitResult == .timedOut {
         timedOut = true
-        process.terminate()
-        _ = exitSemaphore.wait(timeout: .now() + 2)
+        if process.isRunning {
+            process.terminate()
+            let termWait = exitSemaphore.wait(timeout: .now() + 2)
+            if termWait == .timedOut && process.isRunning {
+                Darwin.kill(process.processIdentifier, SIGKILL)
+                _ = exitSemaphore.wait(timeout: .now() + 2)
+            }
+        }
     }
 
-    _ = ioGroup.wait(timeout: .now() + 2)
-
-    let outStr = String(data: stdoutData, encoding: .utf8) ?? ""
-    let errStr = String(data: stderrData, encoding: .utf8) ?? ""
-    return ProcessOutput(exitCode: process.terminationStatus, stdout: outStr, stderr: errStr, timedOut: timedOut)
+    let ioWait = ioGroup.wait(timeout: .now() + 2)
+    let outStr = (ioWait == .success) ? (String(data: stdoutData, encoding: .utf8) ?? "") : ""
+    let errStr = (ioWait == .success) ? (String(data: stderrData, encoding: .utf8) ?? "") : ""
+    let exitCode: Int32 = process.isRunning ? -1 : process.terminationStatus
+    return ProcessOutput(exitCode: exitCode, stdout: outStr, stderr: errStr, timedOut: timedOut)
 }
 
 private func codexBarCLIPath() -> String? {
@@ -641,7 +667,10 @@ private func fetchCodexQuota() -> QuotaResult {
 
 private func containsAuthPrompt(_ text: String) -> Bool {
     let lower = text.lowercased()
-    return lower.contains("sign in")
+    return lower.contains("authentication required")
+        || lower.contains("not logged in")
+        || lower.contains("interactive oauth")
+        || lower.contains("sign in")
         || lower.contains("signed out")
         || lower.contains("login")
         || lower.contains("authenticate")
@@ -778,6 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginAntigravityMenuItem: NSMenuItem?
     private var refreshTimer: Timer?
     private var countdownTimer: Timer?
+    private var wakeRefreshTimer: Timer?
 
     private let codexQueue = DispatchQueue(label: "com.epikaigle.aiquotabar.codex", qos: .utility)
     private let antigravityQueue = DispatchQueue(label: "com.epikaigle.aiquotabar.antigravity", qos: .utility)
@@ -788,6 +818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var codexFastRetriesRemaining = 6
     private var antigravityFastRetriesRemaining = 6
     private var activeMenuProvider: Provider?
+    private var antigravityNeedsAuth = false
 
     private var lastValidCodex: QuotaResult?
     private var lastValidAntigravity: QuotaResult?
@@ -890,6 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if isRightClick {
             activeMenuProvider = provider
+            loginAntigravityMenuItem?.isHidden = !(provider == .antigravity && antigravityNeedsAuth)
             let targetItem = (provider == .codex) ? codexItem : antigravityItem
             targetItem?.menu = statusMenu
             targetItem?.button?.performClick(nil)
@@ -914,7 +946,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleWake() {
-        refreshAll(resetFastRetries: true)
+        wakeRefreshTimer?.invalidate()
+        wakeRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+            self?.refreshAll(resetFastRetries: true)
+        }
     }
 
     @objc private func handleConnectAntigravity() {
@@ -1049,11 +1084,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if agyResult.hasAnyValue {
                         self.lastValidAntigravity = agyResult
                         self.antigravityFailures = 0
+                        self.antigravityNeedsAuth = false
                         self.displayedAntigravity = agyResult
                         self.applyTitle(agyResult.formattedTitle(now: now), to: self.antigravityItem.button)
                     } else {
                         self.antigravityFailures += 1
-                        if let cached = self.lastValidAntigravity, self.antigravityFailures < 3, !agyResult.needsAuth {
+                        self.antigravityNeedsAuth = agyResult.needsAuth
+                        if let cached = self.lastValidAntigravity,
+                           self.antigravityFailures < (agyResult.needsAuth ? 2 : 3) {
                             self.displayedAntigravity = cached
                             self.applyTitle(cached.formattedTitle(now: now), to: self.antigravityItem.button)
                         } else {
@@ -1062,7 +1100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
 
-                    self.loginAntigravityMenuItem?.isHidden = !agyResult.needsAuth
+                    self.loginAntigravityMenuItem?.isHidden = !self.antigravityNeedsAuth
                     self.scheduleAntigravityRetryIfNeeded(hasData: agyResult.hasAnyValue)
                 }
             }

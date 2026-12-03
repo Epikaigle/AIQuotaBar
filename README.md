@@ -17,7 +17,7 @@ A lightweight, native macOS menu bar app that displays live remaining quota perc
   - Left-click the **Codex** item (icon, percentage, or timer) to refresh **only Codex**.
   - Left-click the **Antigravity** item to refresh **only Antigravity**.
   - The clicked item dims briefly (`appearsDisabled`) while fetching so you get immediate visual feedback.
-- **Right-click context menu** (`Right-click` or `Ctrl + Click`) with **Refresh**, **Sign in to Antigravity (agy)…** (shown automatically when re-authentication is needed), and **Quit**.
+- **Right-click context menu** (`Right-click` or `Ctrl + Click`) with **Refresh**, **Sign in** (shown on Antigravity only when authentication is required, so background checks never open browser tabs unprompted), and **Quit**.
 - **Native macOS vector icons**: custom CoreGraphics template paths parsed directly from SVG data, automatically adapting to macOS **Dark Mode** and **Light Mode** with monospaced digits (`NSFont.monospacedDigitSystemFont`).
 - **Zero external Swift dependencies**: a single AppKit file compiled directly with `swiftc`.
 - **Automatic background updates**: refreshes every 3 minutes, updates the local countdown every 15 seconds with zero subprocess overhead, refreshes on Mac wake, and retries quickly on startup if a CLI is still initializing.
@@ -45,7 +45,7 @@ Each menu bar item shows `<5h-countdown> <remaining%> · <weekly-countdown> <rem
 | --- | --- |
 | **Left-click** on Antigravity | Refreshes **Antigravity** only |
 | **Left-click** on Codex | Refreshes **Codex** only |
-| **Right-click** (or `Ctrl + Click`) | Opens menu (**Refresh** for that provider, **Sign in to Antigravity**, **Quit**) |
+| **Right-click** (or `Ctrl + Click`) | Opens menu (**Refresh** for that provider, **Sign in** when Antigravity needs auth, **Quit**) |
 
 ---
 
@@ -151,7 +151,7 @@ The binary supports a few utility flags:
   - Run `codexbar usage --provider codex --source oauth --no-credits --json` to confirm OAuth credentials are valid.
 - **Menu bar shows `--` for Antigravity**:
   - Run `agy -p /usage --output-format json` in Terminal to confirm `agy` is installed and signed in.
-  - If your session expired, right-click the menu bar item and choose **Sign in to Antigravity (agy)…**.
+  - If your session expired, right-click the Antigravity menu bar item and choose **Sign in** (or **Se connecter** in French).
 - **Check if the LaunchAgent is running**:
   ```bash
   launchctl list | grep aiquotabar
@@ -187,9 +187,9 @@ This unloads the `com.epikaigle.aiquotabar` LaunchAgent and removes both the `.p
 ## Architecture
 
 - **Single-file AppKit app** (`Sources/main.swift`): uses `NSApplication.shared` with `.accessory` activation policy (no Dock icon).
-- **Isolated refresh pipelines**: `com.epikaigle.aiquotabar.codex` and `com.epikaigle.aiquotabar.antigravity` run independently on `.utility` dispatch queues with 35-second subprocess timeouts, 10-second fast startup retries (up to 6 attempts), and stale-data caching for up to 2 consecutive failures.
+- **Isolated refresh pipelines**: `com.epikaigle.aiquotabar.codex` and `com.epikaigle.aiquotabar.antigravity` run independently on `.utility` dispatch queues with 35-second subprocess timeouts, 10-second fast startup retries (up to 6 attempts), a 5-second wake-up delay so Keychain/network settle first, and stale-data caching for up to 2 consecutive failures.
 - **Codex fast path + fallback**: reads `~/.codex/auth.json` and calls `https://chatgpt.com/backend-api/wham/usage` directly over a shared ephemeral `URLSession` (~0.4s), falling back to `codexbar usage --provider codex --source oauth --no-credits --json` if the token is missing or expired.
-- **Antigravity fast subprocess + fallback**: runs `agy -p /usage --output-format json` inside an isolated empty working directory (`~/Library/Caches/AIQuotaBar/empty`) with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `NO_COLOR=1` so the CLI skips workspace scanning and update checks, falling back to `codexbar usage --provider antigravity --source auto --json` only when `agy` returns no data (and skipping the fallback when `agy` reports that re-authentication is required).
+- **Antigravity non-interactive subprocess + fallback**: runs `agy -p /usage --output-format json` inside an isolated empty working directory (`~/Library/Caches/AIQuotaBar/empty`) with `CI=true`, `NO_BROWSER=1`, `BROWSER=false`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `NO_COLOR=1`, and a shadowed `open` shim (`~/Library/Caches/AIQuotaBar/nobrowser/open`) so background checks never auto-open OAuth browser tabs when Keychain times out or re-authentication is needed (instead surfacing the right-click **Sign in** button). Falls back to `codexbar usage --provider antigravity --source auto --json` only when `agy` returns no data and does not report an auth error.
 
 ---
 
