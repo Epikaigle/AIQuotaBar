@@ -116,6 +116,13 @@ If you prefer to build and configure everything manually:
        </array>
        <key>RunAtLoad</key>
        <true/>
+       <key>KeepAlive</key>
+       <dict>
+           <key>SuccessfulExit</key>
+           <false/>
+       </dict>
+       <key>ThrottleInterval</key>
+       <integer>10</integer>
    </dict>
    </plist>
    ```
